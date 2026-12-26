@@ -13,8 +13,7 @@ LIBRARY = BASE / "library.json"
 TEMP = BASE / "temp"         # attached files that are played but not saved
 PANEL = BASE / "panel.json"  # remembers where the player message is
 AUDIO = {".mp3", ".mp4", ".m4a", ".wav", ".flac", ".ogg", ".opus", ".webm", ".aac"}
-PAGE, PAGES = 8, 5
-MAX_SONGS = PAGE * PAGES
+PAGE = 10  # saved songs shown per page in /songs
 
 
 def read_json(path, default):
@@ -22,15 +21,8 @@ def read_json(path, default):
 
 
 def save_library(items):
-    """Keep the newest MAX_SONGS. Older ones are removed, uploaded files too."""
+    """Save the list, oldest first. Nothing is ever deleted."""
     items.sort(key=lambda s: s.get("added", 0))
-    while len(items) > MAX_SONGS:
-        old = items.pop(0)
-        if not old["src"].startswith("http"):
-            try:
-                Path(old["src"]).unlink(missing_ok=True)
-            except OSError as e:
-                print("Could not delete old file:", e)
     LIBRARY.write_text(json.dumps(items, indent=2), encoding="utf-8")
 
 
@@ -43,7 +35,7 @@ def songs():
     new = [p for p in sorted(MUSIC.iterdir())
            if p.suffix.lower() == ".mp3" and str(p) not in known]
     items += [{"title": p.stem, "src": str(p), "added": time.time()} for p in new]
-    if new or len(items) != len(saved) or len(items) > MAX_SONGS:
+    if new or len(items) != len(saved):
         save_library(items)
     return items
 
@@ -501,6 +493,20 @@ class AddSong(discord.ui.Modal, title="Add link / file"):
     upload = discord.ui.Label(text="Or attach a file", description="Only MP3s are saved",
                               component=discord.ui.FileUpload(required=False, max_values=1))
 
+    def __init__(self):
+        super().__init__()
+        self.saved = songs()[::-1][:75]  # newest first
+        self.picks = []
+        # a pop-up fits 3 more boxes, and a dropdown holds 25 choices
+        for start in range(0, len(self.saved), 25):
+            chunk = self.saved[start:start + 25]
+            menu = discord.ui.Select(required=False, placeholder="Pick a saved song", options=[
+                discord.SelectOption(label=song["title"][:100], value=str(start + n))
+                for n, song in enumerate(chunk)])
+            self.picks.append(menu)
+            self.add_item(discord.ui.Label(
+                text=f"Saved songs {start + 1}-{start + len(chunk)}", component=menu))
+
     async def on_submit(self, i):
         if not await allowed(i):
             return
@@ -512,6 +518,7 @@ class AddSong(discord.ui.Modal, title="Add link / file"):
             found = [await from_file(f) for f in files]
             if url:
                 found += await from_link(url)
+            found += [self.saved[int(v)] for menu in self.picks for v in menu.values]
             if found:
                 vc = await voice_for(i)
                 if vc:
@@ -630,7 +637,7 @@ class SongList(discord.ui.LayoutView):
     def __init__(self, page=0):
         super().__init__(timeout=600)
         items = songs()[::-1]  # newest first
-        pages = max(1, min(PAGES, -(-len(items) // PAGE)))
+        pages = max(1, -(-len(items) // PAGE))
         self.page = page % pages
         self.add_item(discord.ui.TextDisplay(f"**Saved songs** • page {self.page + 1}/{pages}"
                                              if items else "No saved songs yet. Press **➕** and attach an MP3."))
