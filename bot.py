@@ -1,0 +1,636 @@
+"""DJ Ducky: a private music bot (one server at a time)."""
+import asyncio, io, json, os, queue, re, shutil, subprocess, sys, threading, time, traceback, urllib.request
+from pathlib import Path
+
+import discord
+import yt_dlp
+from discord import app_commands
+from PIL import Image, ImageDraw, ImageFont
+
+BASE = Path(__file__).parent
+MUSIC = BASE / "music"
+LIBRARY = BASE / "library.json"
+TEMP = BASE / "temp"         # attached files that are played but not saved
+PANEL = BASE / "panel.json"  # remembers where the player message is
+AUDIO = {".mp3", ".mp4", ".m4a", ".wav", ".flac", ".ogg", ".opus", ".webm", ".aac"}
+PAGE, PAGES = 8, 5
+MAX_SONGS = PAGE * PAGES
+
+
+def read_json(path, default):
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
+
+
+def save_library(items):
+    """Keep the newest MAX_SONGS. Older ones are removed, uploaded files too."""
+    items.sort(key=lambda s: s.get("added", 0))
+    while len(items) > MAX_SONGS:
+        old = items.pop(0)
+        if not old["src"].startswith("http"):
+            try:
+                Path(old["src"]).unlink(missing_ok=True)
+            except OSError as e:
+                print("Could not delete old file:", e)
+    LIBRARY.write_text(json.dumps(items, indent=2), encoding="utf-8")
+
+
+def songs():
+    """Saved songs, oldest first, including files dropped into the music folder."""
+    saved = read_json(LIBRARY, [])
+    items = [s for s in saved if not s["src"].startswith("http")
+             and s["src"].lower().endswith(".mp3") and Path(s["src"]).exists()]
+    known = {s["src"] for s in items}
+    new = [p for p in sorted(MUSIC.iterdir())
+           if p.suffix.lower() == ".mp3" and str(p) not in known]
+    items += [{"title": p.stem, "src": str(p), "added": time.time()} for p in new]
+    if new or len(items) != len(saved) or len(items) > MAX_SONGS:
+        save_library(items)
+    return items
+
+
+def save_song(title, src):
+    items = [s for s in songs() if s["src"] != src]
+    items.append({"title": title, "src": src, "added": time.time()})
+    save_library(items)
+
+
+def lookup(url, playlist=False):
+    options = {"format": "bestaudio/best", "quiet": True, "noplaylist": not playlist}
+    if playlist:
+        options["extract_flat"] = "in_playlist"
+    with yt_dlp.YoutubeDL(options) as y:
+        return y.extract_info(url, download=False)
+
+
+class Buffered(discord.AudioSource):
+    """Reads audio ahead, so a slow moment doesn't stall and then rush the song."""
+
+    def __init__(self, source):
+        self.source = source
+        self.frames = queue.Queue(maxsize=1500)  # up to 30 seconds (20 ms each)
+        self.finished = self.closed = False
+        threading.Thread(target=self.fill, daemon=True).start()
+
+    def fill(self):
+        try:
+            while not self.closed:
+                frame = self.source.read()
+                if not frame:
+                    break
+                while not self.closed:
+                    try:
+                        self.frames.put(frame, timeout=0.5)
+                        break
+                    except queue.Full:
+                        pass
+        finally:
+            self.finished = True
+
+    async def ready(self):
+        """Wait for about 2 seconds of audio before starting."""
+        for _ in range(300):
+            if self.finished or self.frames.qsize() >= 100:
+                return
+            await asyncio.sleep(0.1)
+
+    def read(self):
+        finished = self.finished
+        try:
+            return self.frames.get_nowait()
+        except queue.Empty:
+            return b"" if finished else bytes(3840)  # brief silence, not a stall
+
+    def cleanup(self):
+        self.closed = True
+        self.source.cleanup()
+
+
+class Player:
+    def __init__(self):
+        self.now = None       # the current song
+        self.history = []
+        self.upcoming = []    # this session's line, first come first served
+        self.loading = None    # token of the song being loaded
+        self.flash = None     # title shown briefly as "Added to Queue"
+        self.vc = None
+        self.status = (None, None)  # (voice channel, text) last set
+        self.locked = False
+        self.token = 0        # ignores "song ended" from replaced songs
+        self.panel = None
+        self.note = ""
+
+    def stop(self, vc=None):
+        """Forget this session's songs. Saved MP3s are not touched."""
+        self.token += 1
+        self.now, self.flash = None, None
+        self.upcoming, self.history = [], []
+        if vc:
+            vc.stop()
+
+    async def play(self, vc, song, remember=True):
+        self.vc = vc
+        self.token += 1
+        token = self.loading = self.token
+        try:
+            await self.start(vc, song, token, remember)
+        finally:
+            if self.loading == token:
+                self.loading = None
+
+    def busy(self, vc):
+        return vc.is_playing() or vc.is_paused() or self.loading == self.token
+
+    async def start(self, vc, song, token, remember):
+        src = song["src"]
+        if token != self.token or not vc.is_connected():
+            return  # something newer was picked
+        vc.stop()
+        loop = asyncio.get_running_loop()
+        started = time.monotonic()
+        feeder = None
+        if src.startswith("http"):
+            # yt-dlp downloads the stream into FFmpeg. Nothing is written to disk.
+            feeder = subprocess.Popen(
+                [sys.executable, "-m", "yt_dlp", "-f", "bestaudio/best", "--no-playlist",
+                 "--quiet", "--no-part", "-o", "-", src], stdout=subprocess.PIPE)
+
+        def done(error):
+            failed = bool(error)
+            if feeder:
+                try:
+                    failed = failed or feeder.wait(timeout=2) != 0
+                except subprocess.TimeoutExpired:
+                    feeder.kill()
+            elif time.monotonic() - started < 1:
+                failed = True
+            asyncio.run_coroutine_threadsafe(self.ended(vc, token, error, failed), loop)
+
+        if feeder:
+            source = discord.FFmpegPCMAudio(feeder.stdout, pipe=True, options="-vn")
+        else:
+            source = discord.FFmpegPCMAudio(src, options="-vn")
+        source = Buffered(source)
+        await source.ready()
+        if token != self.token or not vc.is_connected():
+            source.cleanup()
+            if feeder:
+                feeder.kill()
+            return
+        vc.stop()
+        vc.play(source, after=done)
+        if remember and self.now:
+            self.history.append(self.now)
+        self.now = song
+
+    async def enqueue(self, song):
+        self.upcoming.append(song)
+        self.flash = song
+        await self.refresh()
+        asyncio.create_task(self.clear_flash(song))
+
+    async def clear_flash(self, song):
+        await asyncio.sleep(8)
+        if self.flash is song:
+            self.flash = None
+            await self.refresh()
+
+    async def ended(self, vc, token, error, failed):
+        if token != self.token or not vc.is_connected():
+            return
+        if failed:  # don't race through the list when something is broken
+            print("Playback stopped early:", error)
+            self.now = None
+            self.note = "⚠️ The sound stopped right away. Check the black bot window."
+        else:
+            try:
+                await self.skip(vc)
+            except Exception as e:
+                self.fail(e)
+        await self.refresh()
+
+    def fail(self, e):
+        traceback.print_exception(e)
+        self.note = f"⚠️ Couldn't play: {str(e)[:300]}"
+
+    async def skip(self, vc):
+        """Play the next song in line. Nothing is ever added automatically."""
+        failures = 0
+        while self.upcoming:
+            song = self.upcoming.pop(0)
+            try:
+                return await self.play(vc, song)
+            except Exception as e:  # e.g. a private video inside a playlist
+                failures += 1
+                if failures == 5 or not self.upcoming:
+                    raise
+                print("Skipping a song that wouldn't load:", e)
+        self.token += 1
+        self.now = None
+        vc.stop()
+
+    async def update_status(self):
+        """Show the song under the voice channel name, only while it plays."""
+        vc = self.vc
+        channel = vc.channel if vc and vc.is_connected() else None
+        text = None
+        if channel and self.now and not vc.is_paused():
+            text = f"🎵 {self.now['title']}"[:500]
+        old_channel, old_text = self.status
+        if (channel, text) == (old_channel, old_text):
+            return
+        try:
+            if old_text and old_channel != channel:
+                await old_channel.edit(status=None)
+            if channel and (text or old_text):
+                await channel.edit(status=text)
+            self.status = (channel, text)
+        except discord.HTTPException as e:
+            print("Could not set the channel status (check the permission):", e)
+
+    async def refresh(self):
+        await self.update_status()
+        if self.panel:
+            try:
+                await self.panel.edit(**screen())
+            except discord.HTTPException as e:
+                print("Could not update the song list:", e)
+
+
+player = Player()
+
+
+FONT = BASE / "Handjet.ttf"
+FONT_URL = ("https://raw.githubusercontent.com/google/fonts/main/ofl/handjet/"
+            "Handjet%5BELGR%2CELSH%2Cwght%5D.ttf")
+
+
+def get_font_file():
+    """Download the banner font once. The bot still works if this fails."""
+    if not FONT.exists():
+        try:
+            with urllib.request.urlopen(FONT_URL, timeout=15) as r:
+                FONT.write_bytes(r.read())
+        except OSError as e:
+            print("Could not download the banner font:", e)
+
+
+def font(size, bold=False):
+    try:
+        f = ImageFont.truetype(str(FONT), size)
+        # Handjet holds every weight in one file, so pick the weight here
+        f.set_variation_by_axes([(800 if bold else 400) if b"eight" in a["name"] else a["default"]
+                                 for a in f.get_variation_axes()])
+        return f
+    except OSError:
+        pass
+    try:
+        return ImageFont.truetype("segoeuib.ttf" if bold else "segoeui.ttf", size)
+    except OSError:
+        return ImageFont.load_default(size)
+
+
+def emblem(img, d, src):
+    """YouTube or SoundCloud icon, a computer for files, else a music note."""
+    site = "youtube" if "youtu" in src else "soundcloud" if "soundcloud" in src else None
+    if not src:
+        site = "duck"  # nothing playing
+    path = BASE / "icons" / f"{site}.png"
+    if site and path.exists():
+        icon = Image.open(path).convert("RGBA")
+        img.alpha_composite(icon, (32 - icon.width // 2, 26 - icon.height // 2))
+    elif src and not src.startswith("http"):
+        d.rounded_rectangle((14, 10, 50, 35), 3, outline="#ffe7a8", width=3)
+        d.rectangle((29, 35, 35, 40), fill="#ffe7a8")
+        d.rectangle((22, 40, 42, 43), fill="#ffe7a8")
+    else:
+        d.ellipse((19, 31, 31, 42), fill="#ffe7a8")
+        d.line((30, 37, 30, 11, 44, 16), fill="#ffe7a8", width=4)
+
+
+def banner():
+    """A tiny blue and gold strip: source icon, status and song name."""
+    img = Image.new("RGBA", (900, 52), (0, 0, 0, 0))  # clear space keeps it small
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((0, 0, 639, 51), 12, fill="#0f1f4d")
+    song = player.flash or player.now
+    emblem(img, d, song["src"] if song else "")
+    if player.flash:
+        label, name = "Added to Queue: ", song["title"]
+    elif song:
+        label, name = "Now Playing: ", song["title"]
+    else:
+        label, name = "Click: ", "to Start Jammin'"
+    bold, normal = font(26, bold=True), font(26)
+    d.text((64, 26), label, font=bold, fill="#ffe7a8", anchor="lm")
+    x = 64 + d.textlength(label, font=bold)
+    if not song:  # a drawing of the green + button
+        d.rounded_rectangle((x, 12, x + 28, 40), 6, fill="#248046")
+        d.line((x + 7, 26, x + 21, 26), fill="white", width=4)
+        d.line((x + 14, 19, x + 14, 33), fill="white", width=4)
+        x += 36
+    if d.textlength(name, font=normal) > 624 - x:
+        while name and d.textlength(name + "...", font=normal) > 624 - x:
+            name = name[:-1]
+        name += "..."
+    d.text((x, 26), name, font=normal, fill="#f2c14e", anchor="lm")
+    data = io.BytesIO()
+    img.save(data, "PNG")
+    data.seek(0)
+    return discord.File(data, "now.png")
+
+
+def screen():
+    return {"view": Panel(), "attachments": [banner()]}
+
+
+def is_owner(i):
+    return i.user.id == i.guild.owner_id
+
+
+async def allowed(i):
+    if is_owner(i) or not player.locked:
+        return True
+    await i.response.defer()  # silently ignore; the panel shows the lock
+    return False
+
+
+async def voice_for(i):
+    """Return the voice connection, joining the user's channel if needed."""
+    vc = i.guild.voice_client
+    if is_owner(i) and vc and not i.user.voice:
+        return vc
+    if not i.user.voice:
+        player.note = "Join a voice channel first."
+        return None
+    if not vc:
+        return await i.user.voice.channel.connect()
+    if vc.channel != i.user.voice.channel:
+        if not is_owner(i) and any(m.id == i.guild.owner_id for m in vc.channel.members):
+            player.note = "DJ Ducky is playing for the server owner."
+            return None
+        await vc.move_to(i.user.voice.channel)
+    return vc
+
+
+async def play_or_queue(vc, found):
+    """Add to the end of the line, and start it if nothing is playing."""
+    busy = player.busy(vc)
+    player.upcoming.extend(found)
+    if busy:
+        player.flash = found[0]
+        asyncio.create_task(player.clear_flash(found[0]))
+    else:
+        await player.skip(vc)
+
+
+async def from_link(url):
+    """Look a link up. Nothing from links is ever saved or downloaded."""
+    if not re.match(r"https?://", url):
+        raise ValueError("That isn't a web link.")
+    mix = "list=RD" in url  # YouTube's auto "Mix": just play the one video
+    is_list = not mix and bool(re.search(r"[?&]list=|/playlist|/sets/|/album/", url))
+    info = await asyncio.to_thread(lookup, url, is_list)
+    if "entries" not in info:
+        return [{"title": info.get("title") or url, "src": url}]
+    found = [{"title": e.get("title") or "Playlist song", "src": e.get("url") or e.get("webpage_url")}
+             for e in info["entries"] if e]
+    return [s for s in found if str(s["src"]).startswith("http")]
+
+
+async def from_file(f):
+    """MP3s are saved once. Other audio files are only played."""
+    name = Path(f.filename).name
+    kind = Path(name).suffix.lower()
+    if kind not in AUDIO:
+        raise ValueError(f"{name} isn't an audio or video type I know.")
+    data = await f.read()
+    if kind == ".mp3":
+        for old in songs():  # same file already saved?
+            path = Path(old["src"])
+            if path.stat().st_size == len(data) and path.read_bytes() == data:
+                return old
+    folder = MUSIC if kind == ".mp3" else TEMP
+    path, n = folder / name, 2
+    while path.exists():
+        path, n = folder / f"{Path(name).stem} ({n}){kind}", n + 1
+    path.write_bytes(data)
+    if kind == ".mp3":
+        save_song(Path(name).stem, str(path))
+    return {"title": Path(name).stem, "src": str(path)}
+
+
+class AddSong(discord.ui.Modal, title="Add link / file"):
+    link = discord.ui.Label(text="Link", component=discord.ui.TextInput(
+        placeholder="Add link here", required=False))
+    upload = discord.ui.Label(text="Or attach a file", description="Only MP3s are saved",
+                              component=discord.ui.FileUpload(required=False, max_values=1))
+
+    async def on_submit(self, i):
+        if not await allowed(i):
+            return
+        await i.response.defer()
+        player.note = ""
+        url = self.link.component.value.strip()
+        files = self.upload.component.values
+        try:
+            found = [await from_file(f) for f in files]
+            if url:
+                found += await from_link(url)
+            if found:
+                vc = await voice_for(i)
+                if vc:
+                    await play_or_queue(vc, found)
+        except Exception as e:
+            player.fail(e)
+        await player.refresh()
+
+
+def button(label, callback, custom_id=None, style=discord.ButtonStyle.secondary, emoji=None):
+    b = discord.ui.Button(label=label, style=style, emoji=emoji, **({"custom_id": custom_id} if custom_id else {}))
+    b.callback = callback
+    return b
+
+
+class Panel(discord.ui.LayoutView):
+    """The banner and its five buttons."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+        style = discord.ButtonStyle
+        self.add_item(discord.ui.MediaGallery(discord.MediaGalleryItem("attachment://now.png")))
+        self.add_item(discord.ui.ActionRow(
+            button(None, self.prev, "prev", emoji="⏮️"),
+            button(None, self.pause, "pause", style.primary, emoji="⏯️"),
+            button(None, self.next, "skip", emoji="⏭️")))
+        self.add_item(discord.ui.ActionRow(
+            button(None, self.add, "add", style.success, emoji="➕"),
+            button("Disconnect", self.leave, "leave", style.danger),
+            button(None, self.lock, "lock", emoji="🔒" if player.locked else "🔓")))
+        if player.note:
+            self.add_item(discord.ui.TextDisplay(player.note))
+
+    async def interaction_check(self, i):
+        return await allowed(i)
+
+    async def add(self, i):
+        player.panel = i.message
+        await i.response.send_modal(AddSong())
+
+    async def run(self, i, action):
+        await i.response.defer()
+        player.panel, player.note = i.message, ""
+        try:
+            vc = await voice_for(i)
+            if not vc:
+                return
+            await action(vc)
+        except Exception as e:
+            player.fail(e)
+        await player.refresh()
+
+    async def prev(self, i):
+        async def back(vc):
+            if player.history:
+                if player.now:  # it plays again after the previous one
+                    player.upcoming.insert(0, player.now)
+                await player.play(vc, player.history.pop(), remember=False)
+        await self.run(i, back)
+
+    async def pause(self, i):
+        async def toggle(vc):
+            if vc.is_paused():
+                vc.resume()
+            elif vc.is_playing():
+                vc.pause()
+            else:
+                await player.skip(vc)
+        await self.run(i, toggle)
+
+    async def next(self, i):
+        await self.run(i, player.skip)
+
+    async def leave(self, i):
+        await i.response.defer()  # answer first: leaving can take a few seconds
+        player.panel, player.note = i.message, ""
+        player.stop()
+        shutil.rmtree(TEMP, ignore_errors=True)  # this session's temporary files
+        TEMP.mkdir(exist_ok=True)
+        await player.update_status()  # clear it while still connected
+        try:
+            if i.guild.voice_client:
+                await i.guild.voice_client.disconnect(force=True)
+            # also clears a connection left over from before a restart
+            await i.guild.change_voice_state(channel=None)
+        except Exception as e:
+            player.fail(e)
+        await player.refresh()
+
+    async def lock(self, i):
+        if not is_owner(i):
+            return await i.response.defer()
+        player.locked = not player.locked
+        await i.response.edit_message(**screen())
+
+
+class SongList(discord.ui.LayoutView):
+    """Private list of saved songs, 8 per page."""
+
+    def __init__(self, page=0):
+        super().__init__(timeout=600)
+        items = songs()
+        pages = max(1, min(PAGES, -(-len(items) // PAGE)))
+        self.page = page % pages
+        self.add_item(discord.ui.TextDisplay(f"**Saved songs** • page {self.page + 1}/{pages}"
+                                             if items else "No saved songs yet. Press **➕** and attach an MP3."))
+        start = self.page * PAGE
+        for n, song in enumerate(items[start:start + PAGE], start + 1):
+            self.add_item(discord.ui.ActionRow(button(f"{n}. {song['title'][:70]}", self.pick(song))))
+        if pages > 1:
+            self.add_item(discord.ui.ActionRow(button("‹ Page", self.turn(-1)), button("Page ›", self.turn(1))))
+
+    def turn(self, step):
+        async def press(i):
+            await i.response.edit_message(view=SongList(self.page + step))
+        return press
+
+    def pick(self, song):
+        async def press(i):
+            if not await allowed(i):
+                return
+            await i.response.defer()
+            player.note = ""
+            try:
+                vc = await voice_for(i)
+                if vc:
+                    await play_or_queue(vc, [song])
+            except Exception as e:
+                player.fail(e)
+            await i.delete_original_response()
+            await player.refresh()
+        return press
+
+
+class Ducky(discord.Client):
+    def __init__(self):
+        super().__init__(intents=discord.Intents.default())
+        self.tree = app_commands.CommandTree(self)
+
+    async def on_voice_state_update(self, member, before, after):
+        """Tidy up if someone else removes the bot from the channel."""
+        if member.id == self.user.id and before.channel and not after.channel:
+            await asyncio.sleep(5)  # ignore brief reconnects
+            if not member.guild.me.voice:
+                player.stop()
+                await player.refresh()
+
+    async def setup_hook(self):
+        MUSIC.mkdir(exist_ok=True)
+        shutil.rmtree(TEMP, ignore_errors=True)
+        TEMP.mkdir(exist_ok=True)
+        self.add_view(Panel())  # old buttons work after a restart
+        await self.tree.sync()
+
+
+bot = Ducky()
+
+
+@bot.tree.command(description="Post the DJ Ducky player here")
+@app_commands.guild_only()
+async def panel(i: discord.Interaction):
+    await i.response.send_message(view=Panel(), file=banner())
+    new = await i.original_response()
+    player.panel = await i.channel.fetch_message(new.id)
+    old = read_json(PANEL, None)
+    PANEL.write_text(json.dumps([i.channel_id, new.id]))
+    try:
+        if old and old[0] != i.channel_id:
+            await bot.get_partial_messageable(old[0]).get_partial_message(old[1]).delete()
+        async for message in i.channel.history(limit=100):
+            if message.author == bot.user and message.id != new.id:
+                await message.delete()
+    except discord.HTTPException as e:
+        print("Could not tidy old messages:", e)
+
+
+@bot.tree.command(name="songs", description="Pick from your saved songs")
+@app_commands.guild_only()
+async def song_list(i: discord.Interaction):
+    await i.response.send_message(view=SongList(), ephemeral=True)
+
+
+get_font_file()
+
+for program in ("ffmpeg", "deno"):
+    if not shutil.which(program):
+        print(f"WARNING: {program} was not found. Some or all songs will not play.")
+
+for lib in ("/opt/homebrew/lib/libopus.dylib", "/usr/local/lib/libopus.dylib"):
+    if not discord.opus.is_loaded() and os.path.exists(lib):
+        discord.opus.load_opus(lib)
+
+token_file = BASE / "token.txt"
+token = os.environ.get("DISCORD_TOKEN") or (token_file.read_text().strip() if token_file.exists() else "")
+if not token:
+    token = input("Paste your bot token, then press Enter: ").strip()
+    token_file.write_text(token)
+bot.run(token)

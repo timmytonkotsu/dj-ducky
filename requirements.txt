@@ -1,0 +1,4 @@
+discord.py[voice]>=2.7
+davey>=0.1.7,<0.2
+yt-dlp[default]
+Pillow>=10.1
