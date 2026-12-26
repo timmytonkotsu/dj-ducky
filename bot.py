@@ -54,10 +54,18 @@ def save_song(title, src):
     save_library(items)
 
 
+def browser():
+    """Optional: a browser.txt file naming a browser (e.g. firefox) to sign in with."""
+    path = BASE / "browser.txt"
+    return path.read_text().strip().lower() if path.exists() else ""
+
+
 def lookup(url, playlist=False):
     options = {"format": "bestaudio/best", "quiet": True, "noplaylist": not playlist}
     if playlist:
         options["extract_flat"] = "in_playlist"
+    if browser():
+        options["cookiesfrombrowser"] = (browser(),)
     with yt_dlp.YoutubeDL(options) as y:
         return y.extract_info(url, download=False)
 
@@ -67,7 +75,7 @@ class Buffered(discord.AudioSource):
 
     def __init__(self, source):
         self.source = source
-        self.frames = queue.Queue(maxsize=1500)  # up to 30 seconds (20 ms each)
+        self.frames = queue.Queue(maxsize=15000)  # up to 5 minutes (20 ms each)
         self.finished = self.closed = False
         threading.Thread(target=self.fill, daemon=True).start()
 
@@ -109,11 +117,13 @@ class Player:
     def __init__(self):
         self.now = None       # the current song
         self.history = []
+        self.prepared = {}    # next songs, already loading
         self.upcoming = []    # this session's line, first come first served
         self.loading = None    # token of the song being loaded
         self.flash = None     # title shown briefly as "Added to Queue"
         self.vc = None
         self.status = (None, None)  # (voice channel, text) last set
+        self.presence = None  # text under the bot's name in the member list
         self.locked = False
         self.token = 0        # ignores "song ended" from replaced songs
         self.panel = None
@@ -124,6 +134,7 @@ class Player:
         self.token += 1
         self.now, self.flash = None, None
         self.upcoming, self.history = [], []
+        self.prefetch()  # nothing is waiting, so drop what was loaded
         if vc:
             vc.stop()
 
@@ -141,18 +152,11 @@ class Player:
         return vc.is_playing() or vc.is_paused() or self.loading == self.token
 
     async def start(self, vc, song, token, remember):
-        src = song["src"]
-        if token != self.token or not vc.is_connected():
-            return  # something newer was picked
+        ready = self.prepared.pop(id(song), None)
+        source, feeder = ready or self.prepare(song)
         vc.stop()
         loop = asyncio.get_running_loop()
         started = time.monotonic()
-        feeder = None
-        if src.startswith("http"):
-            # yt-dlp downloads the stream into FFmpeg. Nothing is written to disk.
-            feeder = subprocess.Popen(
-                [sys.executable, "-m", "yt_dlp", "-f", "bestaudio/best", "--no-playlist",
-                 "--quiet", "--no-part", "-o", "-", src], stdout=subprocess.PIPE)
 
         def done(error):
             failed = bool(error)
@@ -165,11 +169,6 @@ class Player:
                 failed = True
             asyncio.run_coroutine_threadsafe(self.ended(vc, token, error, failed), loop)
 
-        if feeder:
-            source = discord.FFmpegPCMAudio(feeder.stdout, pipe=True, options="-vn")
-        else:
-            source = discord.FFmpegPCMAudio(src, options="-vn")
-        source = Buffered(source)
         await source.ready()
         if token != self.token or not vc.is_connected():
             source.cleanup()
@@ -193,6 +192,36 @@ class Player:
         if self.flash is song:
             self.flash = None
             await self.refresh()
+
+    def prepare(self, song):
+        """Start loading a song. Nothing is written to disk."""
+        src, feeder = song["src"], None
+        if src.startswith("http"):
+            feeder = subprocess.Popen(
+                [sys.executable, "-m", "yt_dlp", "-f", "bestaudio/best", "--no-playlist",
+                 "--quiet", "--no-part", "-o", "-",
+                 *(["--cookies-from-browser", browser()] if browser() else []), src],
+                stdout=subprocess.PIPE)
+            audio = discord.FFmpegPCMAudio(feeder.stdout, pipe=True, options="-vn")
+        else:
+            audio = discord.FFmpegPCMAudio(src, options="-vn")
+        return Buffered(audio), feeder
+
+    def prefetch(self):
+        """Keep the next 3 songs loading, and drop any that are no longer next."""
+        wanted = {id(song): song for song in self.upcoming[:3]}
+        for key in list(self.prepared):
+            if key not in wanted:
+                source, feeder = self.prepared.pop(key)
+                if feeder:
+                    feeder.kill()
+                source.cleanup()
+        for key, song in wanted.items():
+            if key not in self.prepared:
+                try:
+                    self.prepared[key] = self.prepare(song)
+                except Exception as e:
+                    print("Could not load the next song early:", e)
 
     async def ended(self, vc, token, error, failed):
         if token != self.token or not vc.is_connected():
@@ -235,6 +264,14 @@ class Player:
         text = None
         if channel and self.now and not vc.is_paused():
             text = f"🎵 {self.now['title']}"[:500]
+        under_name = text[:128] if text else None
+        if under_name != self.presence:
+            self.presence = under_name
+            try:
+                await bot.change_presence(
+                    activity=discord.CustomActivity(name=under_name) if under_name else None)
+            except Exception as e:
+                print("Could not update the member list text:", e)
         old_channel, old_text = self.status
         if (channel, text) == (old_channel, old_text):
             return
@@ -248,7 +285,9 @@ class Player:
             print("Could not set the channel status (check the permission):", e)
 
     async def refresh(self):
+        self.prefetch()
         await self.update_status()
+        await load_thumbnail(self.now)
         if self.panel:
             try:
                 await self.panel.edit(**screen())
@@ -339,8 +378,44 @@ def banner():
     return discord.File(data, "now.png")
 
 
+thumbs = {}  # picture address -> downloaded picture
+
+
+async def load_thumbnail(song):
+    url = thumbnail(song) if song and song["src"].startswith("http") else None
+    if not url or url in thumbs:
+        return
+
+    def fetch():
+        with urllib.request.urlopen(url, timeout=8) as r:
+            picture = Image.open(io.BytesIO(r.read())).convert("RGBA")
+        picture.thumbnail((240, 135))
+        return picture
+
+    try:
+        thumbs[url] = await asyncio.to_thread(fetch)
+    except Exception as e:
+        print("Could not load the thumbnail:", e)
+
+
+def pictures():
+    """The banner, plus the thumbnail when a link is playing."""
+    files = [banner()]
+    song = player.now
+    picture = thumbs.get(thumbnail(song)) if song and song["src"].startswith("http") else None
+    if picture:
+        # clear space on the right keeps the picture small and on the left
+        canvas = Image.new("RGBA", (900, picture.height), (0, 0, 0, 0))
+        canvas.alpha_composite(picture, (0, 0))
+        data = io.BytesIO()
+        canvas.save(data, "PNG")
+        data.seek(0)
+        files.append(discord.File(data, "thumb.png"))
+    return files
+
+
 def screen():
-    return {"view": Panel(), "attachments": [banner()]}
+    return {"view": Panel(), "attachments": pictures()}
 
 
 def is_owner(i):
@@ -391,8 +466,9 @@ async def from_link(url):
     is_list = not mix and bool(re.search(r"[?&]list=|/playlist|/sets/|/album/", url))
     info = await asyncio.to_thread(lookup, url, is_list)
     if "entries" not in info:
-        return [{"title": info.get("title") or url, "src": url}]
-    found = [{"title": e.get("title") or "Playlist song", "src": e.get("url") or e.get("webpage_url")}
+        return [{"title": info.get("title") or url, "src": url, "thumb": info.get("thumbnail")}]
+    found = [{"title": e.get("title") or "Playlist song", "src": e.get("url") or e.get("webpage_url"),
+              "thumb": (e.get("thumbnails") or [{}])[-1].get("url")}
              for e in info["entries"] if e]
     return [s for s in found if str(s["src"]).startswith("http")]
 
@@ -445,6 +521,14 @@ class AddSong(discord.ui.Modal, title="Add link / file"):
         await player.refresh()
 
 
+def thumbnail(song):
+    """The picture for a link: YouTube's by video ID, otherwise what the site gave."""
+    video = re.search(r"(?:youtu\.be/|[?&]v=|/shorts/|/live/)([\w-]{11})", song["src"])
+    if video and "youtu" in song["src"]:
+        return f"https://i.ytimg.com/vi/{video[1]}/mqdefault.jpg"
+    return song.get("thumb")
+
+
 def button(label, callback, custom_id=None, style=discord.ButtonStyle.secondary, emoji=None):
     b = discord.ui.Button(label=label, style=style, emoji=emoji, **({"custom_id": custom_id} if custom_id else {}))
     b.callback = callback
@@ -458,14 +542,22 @@ class Panel(discord.ui.LayoutView):
         super().__init__(timeout=None)
         style = discord.ButtonStyle
         self.add_item(discord.ui.MediaGallery(discord.MediaGalleryItem("attachment://now.png")))
+        src = player.now["src"] if player.now else ""
+        if src.startswith("http"):
+            site = ("YouTube" if "youtu" in src else
+                    "SoundCloud" if "soundcloud" in src else "the website")
+            self.add_item(discord.ui.TextDisplay(f"[Open on {site}](<{src}>)"))
+            if thumbs.get(thumbnail(player.now)):  # left aligned, just above the buttons
+                self.add_item(discord.ui.MediaGallery(discord.MediaGalleryItem("attachment://thumb.png")))
         self.add_item(discord.ui.ActionRow(
             button(None, self.prev, "prev", emoji="⏮️"),
             button(None, self.pause, "pause", style.primary, emoji="⏯️"),
             button(None, self.next, "skip", emoji="⏭️")))
-        self.add_item(discord.ui.ActionRow(
+        bottom = discord.ui.ActionRow(
             button(None, self.add, "add", style.success, emoji="➕"),
             button("Disconnect", self.leave, "leave", style.danger),
-            button(None, self.lock, "lock", emoji="🔒" if player.locked else "🔓")))
+            button(None, self.lock, "lock", emoji="🔒" if player.locked else "🔓"))
+        self.add_item(bottom)
         if player.note:
             self.add_item(discord.ui.TextDisplay(player.note))
 
@@ -537,16 +629,30 @@ class SongList(discord.ui.LayoutView):
 
     def __init__(self, page=0):
         super().__init__(timeout=600)
-        items = songs()
+        items = songs()[::-1]  # newest first
         pages = max(1, min(PAGES, -(-len(items) // PAGE)))
         self.page = page % pages
         self.add_item(discord.ui.TextDisplay(f"**Saved songs** • page {self.page + 1}/{pages}"
                                              if items else "No saved songs yet. Press **➕** and attach an MP3."))
         start = self.page * PAGE
         for n, song in enumerate(items[start:start + PAGE], start + 1):
-            self.add_item(discord.ui.ActionRow(button(f"{n}. {song['title'][:70]}", self.pick(song))))
+            self.add_item(discord.ui.ActionRow(
+                button(f"{n}. {song['title'][:70]}", self.pick(song)),
+                button(None, self.download(song), emoji="⬇️")))
         if pages > 1:
             self.add_item(discord.ui.ActionRow(button("‹ Page", self.turn(-1)), button("Page ›", self.turn(1))))
+
+    def download(self, song):
+        async def press(i):
+            await i.response.defer(ephemeral=True, thinking=True)
+            path = Path(song["src"])
+            if not path.exists():
+                await i.followup.send("That MP3 is no longer saved.", ephemeral=True)
+            elif path.stat().st_size > i.guild.filesize_limit:
+                await i.followup.send("This MP3 is too big for Discord to send here.", ephemeral=True)
+            else:  # only the person who clicked sees this
+                await i.followup.send(file=discord.File(path), ephemeral=True)
+        return press
 
     def turn(self, step):
         async def press(i):
@@ -597,7 +703,9 @@ bot = Ducky()
 @bot.tree.command(description="Post the DJ Ducky player here")
 @app_commands.guild_only()
 async def panel(i: discord.Interaction):
-    await i.response.send_message(view=Panel(), file=banner())
+    await i.response.defer()
+    await load_thumbnail(player.now)
+    await i.followup.send(view=Panel(), files=pictures())
     new = await i.original_response()
     player.panel = await i.channel.fetch_message(new.id)
     old = read_json(PANEL, None)
