@@ -1,7 +1,6 @@
 """DJ Ducky: a private music bot (one server at a time)."""
-import asyncio, hashlib, html, io, json, os, queue, re, shutil, subprocess, sys, threading, time, traceback, urllib.request
+import asyncio, io, json, os, queue, re, shutil, subprocess, sys, threading, time, traceback, urllib.request
 from pathlib import Path
-from urllib.parse import urlparse
 
 import discord
 import yt_dlp
@@ -14,7 +13,6 @@ LIBRARY = BASE / "library.json"
 TEMP = BASE / "temp"         # attached files that are played but not saved
 PANEL = BASE / "panel.json"  # remembers where the player message is
 AUDIO = {".mp3", ".mp4", ".m4a", ".wav", ".flac", ".ogg", ".opus", ".webm", ".aac"}
-KEEP_DOWNLOADS = True  # True: downloads stay in music. False: they go in temp
 PAGE = 10  # saved songs shown per page in /songs
 
 
@@ -64,78 +62,9 @@ def lookup(url, playlist=False):
         return y.extract_info(url, download=False)
 
 
-def is_suno(url):
-    return (urlparse(url).hostname or "") in ("suno.com", "www.suno.com")
-
-
-def suno_lookup(url):
-    """Turn a Suno song or share link into something ffmpeg can play."""
-    def get(address, extra={}):
-        request = urllib.request.Request(address, headers={"User-Agent": "Mozilla/5.0", **extra})
-        return urllib.request.urlopen(request, timeout=15)
-
-    with get(url) as r:  # short /s/ links redirect to the song page
-        final, page = r.geturl(), r.read().decode("utf-8", "replace")
-    found = re.search(r"/song/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})", final)
-    if not is_suno(final) or not found:
-        raise ValueError("That isn't a Suno song link. Open one song and use Share.")
-
-    def meta(name):
-        for tag in re.findall(r"<meta\b[^>]*>", page):
-            if f'"{name}"' in tag:
-                value = re.search(r'content="([^"]*)"', tag)
-                if value:
-                    return html.unescape(value[1])
-
-    audio = f"https://cdn1.suno.ai/{found[1]}.mp3"
-    try:  # ask for one byte, so a private or blocked song fails here with a message
-        get(audio, {"Range": "bytes=0-0"}).close()
-    except OSError as e:
-        raise ValueError(f"Suno wouldn't give out the audio for that song ({e}).")
-    title = (meta("og:title") or "").removesuffix("| Suno").strip() or "Suno song"
-    return {"title": title, "src": final, "audio": audio, "thumb": meta("og:image")}
-
-
-STREAM_ONLY = ("youtube.com", "youtu.be", "soundcloud.com", "snd.sc")  # never downloaded
-
-
-def stream_only(url):
-    host = urlparse(url).hostname or ""
-    return any(host == site or host.endswith("." + site) for site in STREAM_ONLY)
-
-
-def download(song):
-    """Download a link's audio before playing, so playing can't stutter."""
-    folder = MUSIC if KEEP_DOWNLOADS else TEMP
-    folder.mkdir(exist_ok=True)
-    title = re.sub(r'[\\/:*?"<>|%\x00-\x1f]', "", song["title"])[:60].strip() or "song"
-    name = f"{title} [{hashlib.sha1(song['src'].encode()).hexdigest()[:6]}]"
-    if song.get("audio"):  # Suno already provides an MP3, so keep it exactly as it is
-        path, part = folder / f"{name}.mp3", folder / f"{name}.part"
-        if not path.exists():
-            request = urllib.request.Request(song["audio"], headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(request, timeout=30) as r, part.open("wb") as f:
-                shutil.copyfileobj(r, f)
-            part.replace(path)
-    else:  # other sites: best audio in its original format (converting would lose quality)
-        options = {"format": "bestaudio/best", "quiet": True, "noplaylist": True,
-                   "outtmpl": str(folder / f"{name}.%(ext)s")}
-        if browser():
-            options["cookiesfrombrowser"] = (browser(),)
-        with yt_dlp.YoutubeDL(options) as y:
-            info = y.extract_info(song["src"], download=True)
-            path = Path(info.get("requested_downloads", [{}])[0].get("filepath")
-                        or y.prepare_filename(info))
-    return {**song, "file": str(path)}
-
-
-async def fetch_link(song):
-    """Download one link, and list it in saved songs if it was kept as an MP3."""
-    song = await asyncio.to_thread(download, song)
-    path = Path(song["file"])
-    if KEEP_DOWNLOADS and path.suffix.lower() == ".mp3":
-        save_song(song["title"], str(path))
-    return song
+# No video, and even out the volume so every song is about equally loud.
+# A lower I= number (such as -20) makes everything quieter.
+LEVEL = "-vn -af loudnorm=I=-16:TP=-1.5:LRA=11"
 
 
 class Buffered(discord.AudioSource):
@@ -264,21 +193,15 @@ class Player:
     def prepare(self, song):
         """Start loading a song. Nothing is written to disk."""
         src, feeder = song["src"], None
-        if song.get("file") and Path(song["file"]).exists():  # downloaded link
-            audio = discord.FFmpegPCMAudio(song["file"], options="-vn")
-        elif song.get("audio"):  # Suno: ffmpeg streams it directly
-            audio = discord.FFmpegPCMAudio(
-                song["audio"], options="-vn",
-                before_options="-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5")
-        elif src.startswith("http"):
+        if src.startswith("http"):
             feeder = subprocess.Popen(
                 [sys.executable, "-m", "yt_dlp", "-f", "bestaudio/best", "--no-playlist",
                  "--quiet", "--no-part", "-o", "-",
                  *(["--cookies-from-browser", browser()] if browser() else []), src],
                 stdout=subprocess.PIPE)
-            audio = discord.FFmpegPCMAudio(feeder.stdout, pipe=True, options="-vn")
+            audio = discord.FFmpegPCMAudio(feeder.stdout, pipe=True, options=LEVEL)
         else:
-            audio = discord.FFmpegPCMAudio(src, options="-vn")
+            audio = discord.FFmpegPCMAudio(src, options=LEVEL)
         return Buffered(audio), feeder
 
     def prefetch(self):
@@ -536,17 +459,11 @@ async def from_link(url):
     """Look a link up. Nothing from links is ever saved or downloaded."""
     if not re.match(r"https?://", url):
         raise ValueError("That isn't a web link.")
-    if is_suno(url):
-        song = await asyncio.to_thread(suno_lookup, url)
-        return [await fetch_link(song)]
     mix = "list=RD" in url  # YouTube's auto "Mix": just play the one video
     is_list = not mix and bool(re.search(r"[?&]list=|/playlist|/sets/|/album/", url))
     info = await asyncio.to_thread(lookup, url, is_list)
     if "entries" not in info:
-        song = {"title": info.get("title") or url, "src": url, "thumb": info.get("thumbnail")}
-        if not stream_only(url) and not info.get("is_live"):
-            song = await fetch_link(song)
-        return [song]
+        return [{"title": info.get("title") or url, "src": url, "thumb": info.get("thumbnail")}]
     found = [{"title": e.get("title") or "Playlist song", "src": e.get("url") or e.get("webpage_url"),
               "thumb": (e.get("thumbnails") or [{}])[-1].get("url")}
              for e in info["entries"] if e]
@@ -639,8 +556,7 @@ class Panel(discord.ui.LayoutView):
         self.add_item(discord.ui.MediaGallery(discord.MediaGalleryItem("attachment://now.png")))
         src = player.now["src"] if player.now else ""
         if src.startswith("http"):
-            site = ("Suno" if is_suno(src) else
-                    "YouTube" if "youtu" in src else
+            site = ("YouTube" if "youtu" in src else
                     "SoundCloud" if "soundcloud" in src else "the website")
             self.add_item(discord.ui.TextDisplay(f"[Open on {site}](<{src}>)"))
             if thumbs.get(thumbnail(player.now)):  # left aligned, just above the buttons
